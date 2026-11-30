@@ -52,7 +52,8 @@ Evidence is reused only when all of this holds; anything else refuses.
   [runner identity](#runner-identity) policy, each job also records the image identity its runner
   reports, held to that policy per variant and profile.
 - **Fresh enough.** The selected attempt started at most `max_age_hours` (48 at most) before the
-  release reads it, and not in the future.
+  release reads it, and not in the future; where a re-run of failed jobs kept evidence of an earlier
+  attempt, that attempt's start is held to the limit too.
 - **Still true at the end.** The run's attempt and the selection are read again after collection,
   every workflow's selection once more after all of them, and the release tag must name the commit
   as an annotated tag, with the same tag object, before and after.
@@ -195,9 +196,15 @@ event (`pull_request`, `pull_request_target`, `pull_request_review`...) or `merg
    `success`: otherwise `run-race` or `run-result`, the decision record naming the run, attempt and
    result.
 
-Jobs are read from that attempt's own job list, so jobs of another attempt never count; a
-failed-jobs-only re-run whose kept jobs belong to an earlier attempt refuses. Artifacts must carry
-the selected attempt in their name. An artifact's archive is read, never extracted. Before its
+Jobs are read from that attempt's own job list. A re-run of failed jobs lists every job in its new
+attempt, one it did not run again under a new id, with no runner group and the times and runner of
+the attempt it last ran in. Such a job's evidence is the artifact of the newest earlier attempt
+that has one (`ci-evidence-<workflow key>-<job key>-<attempt>`), taken only when that attempt is
+the run's own, at the commit and completed, and its own job list records the job as run and
+succeeded there with the very times and runner the newest attempt reports for it; any other case
+refuses (`attempt-identity`, `job-coverage`, `job-identity`, `job-result`, `job-execution`). The
+runner group is checked where the job ran, and the age limit holds for the earliest attempt any
+evidence is taken from. Every other artifact must carry the selected attempt in its name. An artifact's archive is read, never extracted. Before its
 entries are checked, an archive that does not open, a compression other than stored or deflated,
 or members declared over 256 KiB is `unavailable-or-malformed`; then the archive must hold exactly
 one `evidence.json` (`artifact-entries`); then content over 256 KiB when read, nesting deeper than
@@ -445,9 +452,11 @@ It holds:
 - per workflow: `workflow_id`, `path`, `name`, `events`, the number of runs at the commit and of
   applicable ones, the newest runs at the commit, scanned or not (id, attempt, event, branch,
   status, conclusion, start), the
-  selected `run_id`, `attempt`, `event`, `status`, `conclusion`, `run_started_at`, `age_hours`,
+  selected `run_id`, `attempt`, `event`, `status`, `conclusion`, `run_started_at`, `age_hours`
+  (the oldest evidence's), `evidence_attempts` (the attempts evidence was taken from),
   and the reusable workflows the run resolved (`referenced_workflows`, each with its commit);
-- per job: display name, job id, result, labels, start and end, the artifact (id, name, digest),
+- per job: display name, job id, the attempt its evidence is from and the id of the job there
+  (`attempt`, `ran_job_id`), result, labels, start and end, the artifact (id, name, digest),
   the recorded runtime and check results, and, under `pull_request_reuse`, `reused` (what the job
   took from its pull request's run, with that run's start, or `null`); and each skipped job's
   conclusion.
@@ -463,7 +472,7 @@ repository metadata, ids, timestamps and tool versions only; command errors are 
 | wrong repository | `run-repository`, `repository-identity`, `context-repository`, `context-repository-id`, `artifact-run` |
 | wrong event or branch (pull request head, synthetic merge, merge queue, another branch) | `run-missing`, `run-trigger`, `branch-default`, `evidence-identity` |
 | wrong workflow, mutable status name | `workflow-identity`, `run-workflow`, `job-identity`, `run-missing` |
-| missing or failed job, matrix leg or check | `job-coverage`, `job-result`, `artifact-coverage`, `check-coverage` |
+| missing or failed job, matrix leg or check | `job-coverage`, `job-result`, `job-execution`, `attempt-identity`, `artifact-coverage`, `check-coverage` |
 | unexpected skip | `job-skipped`, `job-not-skipped`, `check-result` |
 | newer failed, cancelled or running attempt | `run-result`, `run-unfinished`, `run-newer-failed`, `run-race`, `attempt-changed`, `latest-changed`, `final-latest-changed` |
 | changed inputs | `input-identity`, `runtime-identity`, `job-runner`, `evidence-identity` |

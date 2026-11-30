@@ -566,6 +566,188 @@ class NewerAttempt(Gate):
         self.refuses('latest-changed')
 
 
+class FailedJobsRerunTest(unittest.TestCase):
+    """The gate over a re-run of failed jobs, by fixtures written here by hand in the shape the
+    Actions API gives one: the newer attempt lists a job it did not run again under a new id, its
+    own attempt number and no runner group, with the times and runner of the attempt the job ran in,
+    whose artifact holds the job's evidence. Here attempt 2 re-ran the macOS job, which failed in
+    attempt 1, and not the Linux job."""
+
+    JOBS = 'actions/runs/100/attempts/%d/jobs?per_page=100&page=1'
+    ARTIFACTS = 'actions/runs/100/artifacts?per_page=100&page=1'
+    INPUTS = {'.github/ci-evidence.json': '1' * 40, '.github/workflows/ci.yml': '2' * 40}
+    RUNTIME = {'linux': {'runner': {'RUNNER_OS': 'Linux', 'RUNNER_ARCH': 'X64'},
+                         'tools': {'go': 'go version go1.26.5 linux/amd64'}},
+               'macos': {'runner': {'RUNNER_OS': 'macOS', 'RUNNER_ARCH': 'ARM64'},
+                         'tools': {'go': 'go version go1.26.5 darwin/arm64'}}}
+
+    def config(self):
+        profiles = {os_key: {'platform': dict(runtime['runner']), 'compare': 'pins',
+                             'tools': {'go': ['go', 'version']}, 'pins': dict(runtime['tools'])}
+                    for os_key, runtime in self.RUNTIME.items()}
+        jobs = {'test-' + os_key: {'name': 'test (%s-latest)' % os_key.replace('linux', 'ubuntu'),
+                                   'job_id': 'test', 'labels': ['%s-latest' % os_key.replace('linux', 'ubuntu')],
+                                   'profile': os_key, 'checks': []} for os_key in self.RUNTIME}
+        return {'schema': 2, 'repository': REPO, 'branch': 'main', 'max_age_hours': 48, 'inputs': [],
+                'fresh_at_release': [], 'profiles': profiles,
+                'workflows': {'ci': {'path': '.github/workflows/ci.yml', 'name': 'CI', 'events': ['push'],
+                                     'jobs': jobs}}}
+
+    def job(self, os_key, attempt, ran_in, **changes):
+        """The listing of attempt `attempt` of the job of os_key, which ran in attempt `ran_in`."""
+        times = {1: ('2026-10-25T10:00:05Z', '2026-10-25T10:05:00Z'),
+                 2: ('2026-10-25T11:00:05Z', '2026-10-25T11:05:00Z')}[ran_in]
+        runner = 1000 * ran_in + (1 if os_key == 'linux' else 2)
+        label = '%s-latest' % os_key.replace('linux', 'ubuntu')
+        job = dict(HOSTED if attempt == ran_in else {'runner_group_id': None,
+                                                          'runner_group_name': 'GitHub Actions'},
+                   id=100 * attempt + runner, name='test (%s)' % label, run_id=100, run_attempt=attempt,
+                   head_sha=SHA, head_branch='main', workflow_name='CI', status='completed',
+                   conclusion='success', labels=[label], started_at=times[0], completed_at=times[1],
+                   runner_id=runner, runner_name='GitHub Actions %d' % runner)
+        job.update(changes)
+        return job
+
+    def setUp(self):
+        attempt = lambda number, started, conclusion: {
+            'id': 100, 'run_attempt': number, 'event': 'push', 'head_branch': 'main', 'head_sha': SHA,
+            'workflow_id': 9, 'path': '.github/workflows/ci.yml', 'status': 'completed',
+            'conclusion': conclusion, 'pull_requests': [], 'created_at': '2026-10-25T10:00:00Z',
+            'run_started_at': started, 'updated_at': started,
+            'repository': {'id': REPO_ID, 'full_name': REPO},
+            'head_repository': {'id': REPO_ID, 'full_name': REPO}}
+        run = attempt(2, '2026-10-25T11:00:00Z', 'success')
+        origin = {'id': 100, 'head_sha': SHA, 'head_branch': 'main', 'repository_id': REPO_ID,
+                  'head_repository_id': REPO_ID}
+        self.data = {
+            '': {'id': REPO_ID, 'full_name': REPO, 'default_branch': 'main'},
+            'git/ref/tags/v1.2.3': {'ref': 'refs/tags/v1.2.3', 'object': {'type': 'tag', 'sha': TAG_OBJECT}},
+            'git/tags/' + TAG_OBJECT: {'object': {'type': 'commit', 'sha': SHA}},
+            'actions/workflows/ci.yml': {'id': 9, 'name': 'CI', 'path': '.github/workflows/ci.yml',
+                                         'state': 'active'},
+            RUNS: {'total_count': 1, 'workflow_runs': [run]},
+            'actions/runs/100': run,
+            'actions/runs/100/attempts/1': attempt(1, '2026-10-25T10:00:00Z', 'failure'),
+            self.JOBS % 2: {'total_count': 2, 'jobs': [self.job('linux', 2, 1), self.job('macos', 2, 2)]},
+            self.JOBS % 1: {'total_count': 2, 'jobs': [self.job('linux', 1, 1),
+                                                       self.job('macos', 1, 1, conclusion='failure')]},
+            self.ARTIFACTS: {'total_count': 2, 'artifacts': [
+                {'id': 301, 'name': 'ci-evidence-ci-test-linux-1', 'expired': False,
+                 'created_at': '2026-10-25T10:04:59Z', 'workflow_run': dict(origin)},
+                {'id': 302, 'name': 'ci-evidence-ci-test-macos-2', 'expired': False,
+                 'created_at': '2026-10-25T11:04:58Z', 'workflow_run': dict(origin)}]},
+        }
+        self.payloads = {301: self.payload('linux', 1), 302: self.payload('macos', 2)}
+
+    def payload(self, os_key, attempt):
+        return {'schema': 2, 'repository': REPO, 'repository_id': REPO_ID, 'source': SHA,
+                'inputs': dict(self.INPUTS), 'workflow': 'ci', 'workflow_path': '.github/workflows/ci.yml',
+                'workflow_name': 'CI', 'job': 'test-' + os_key, 'run_id': 100, 'attempt': attempt,
+                'event': 'push', 'ref': 'refs/heads/main', 'runtime': json.loads(json.dumps(self.RUNTIME[os_key])),
+                'coverage': {}}
+
+    def decide(self):
+        data = json.loads(json.dumps(self.data))
+        for artifact in data[self.ARTIFACTS]['artifacts']:
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, 'w') as archive:
+                archive.writestr('evidence.json', json.dumps(self.payloads[artifact['id']]))
+            raw = output.getvalue()
+            data['actions/artifacts/%d/zip' % artifact['id']] = raw
+            artifact.update(size_in_bytes=len(raw), digest='sha256:' + hashlib.sha256(raw).hexdigest())
+        class API(e.API):
+            def get(self, suffix, binary=False):
+                if suffix not in data:
+                    raise e.Refusal('api-unavailable', 'no fixture for ' + suffix)
+                return json.loads(json.dumps(data[suffix])) if not binary else data[suffix]
+
+        source = {'schema': 2, 'repository': REPO, 'repository_id': REPO_ID, 'source': SHA,
+                  'inputs': dict(self.INPUTS)}
+        self.record = {'workflows': {}, 'mode': 'publication'}
+        e.decide(API(REPO), self.config(), source, 'v1.2.3', NOW, self.record)
+        return (self.record['refusal'] or {}).get('code', self.record['decision'])
+
+    def listed(self, attempt, os_key):
+        jobs = self.data[self.JOBS % attempt]['jobs']
+        return [job for job in jobs if job['name'].startswith('test (' + os_key.replace('linux', 'ubuntu'))][0]
+
+    def test_a_rerun_of_failed_jobs_is_taken_from_the_attempt_each_job_last_ran_in(self):
+        self.assertEqual(self.decide(), 'reuse')
+        trail = self.record['workflows']['ci']
+        self.assertEqual((trail['run_id'], trail['attempt'], trail['evidence_attempts']), (100, 2, [1, 2]))
+        self.assertEqual({key: (job['attempt'], job['job_id'], job['ran_job_id'])
+                          for key, job in trail['jobs'].items()},
+                         {'test-linux': (1, 1201, 1101), 'test-macos': (2, 2202, 2202)})
+        # The age is the oldest evidence's, attempt 1's, not attempt 2's.
+        self.assertEqual(trail['age_hours'], 2.0)
+
+    def test_a_full_attempt_is_taken_as_before(self):
+        self.data[self.JOBS % 2]['jobs'][0] = self.job('linux', 2, 2)
+        self.data[self.ARTIFACTS]['artifacts'][0].update(name='ci-evidence-ci-test-linux-2',
+                                                         created_at='2026-10-25T11:04:59Z')
+        self.payloads[301]['attempt'] = 2
+        # An earlier run of the job that kept its evidence too: the newest is taken.
+        self.data[self.ARTIFACTS]['artifacts'].append(dict(self.data[self.ARTIFACTS]['artifacts'][0], id=303,
+                                                           name='ci-evidence-ci-test-linux-1',
+                                                           created_at='2026-10-25T10:04:59Z'))
+        self.data[self.ARTIFACTS]['total_count'] = 3
+        self.payloads[303] = self.payload('linux', 1)
+        self.assertEqual(self.decide(), 'reuse')
+        self.assertEqual(self.record['workflows']['ci']['evidence_attempts'], [2])
+        # Attempt 1 is not read when no evidence is taken from it.
+        del self.data['actions/runs/100/attempts/1'], self.data[self.JOBS % 1]
+        self.assertEqual(self.decide(), 'reuse')
+
+    def test_evidence_older_than_the_limit_is_refused_though_the_newest_attempt_is_not(self):
+        self.data['actions/runs/100/attempts/1']['run_started_at'] = '2026-10-23T11:59:59Z'
+        self.assertEqual(self.decide(), 'run-age')
+        self.data['actions/runs/100/attempts/1']['run_started_at'] = '2026-10-23T12:00:00Z'
+        self.assertEqual(self.decide(), 'reuse')
+
+    def test_a_job_whose_latest_run_failed_is_refused(self):
+        cases = {
+            'the attempt it ran in records a failure': (
+                lambda: self.listed(1, 'linux').update(conclusion='failure'), 'job-result'),
+            'the newest attempt ran it again, and it failed': (
+                lambda: (self.data[self.JOBS % 2]['jobs'].__setitem__(0, self.job('linux', 2, 2, conclusion='failure')),
+                         self.data['actions/runs/100'].update(conclusion='failure'),
+                         self.data[RUNS]['workflow_runs'][0].update(conclusion='failure')), 'run-result'),
+            'the newest attempt ran it again and kept no evidence of that run': (
+                lambda: self.data[self.JOBS % 2]['jobs'].__setitem__(0, self.job('linux', 2, 2)), 'job-execution'),
+            'the newest attempt carries another run of it': (
+                lambda: self.listed(2, 'linux').update(runner_id=9, runner_name='GitHub Actions 9'), 'job-execution'),
+            'the attempt it ran in has not completed': (
+                lambda: self.data['actions/runs/100/attempts/1'].update(status='in_progress'), 'attempt-identity'),
+        }
+        for name, (change, code) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                change()
+                self.assertEqual(self.decide(), code)
+
+    def test_evidence_of_another_commit_attempt_or_runner_is_refused(self):
+        cases = {
+            'the job ran at another commit': (lambda: self.listed(1, 'linux').update(head_sha=OTHER), 'job-identity'),
+            'the attempt is at another commit': (
+                lambda: self.data['actions/runs/100/attempts/1'].update(head_sha=OTHER), 'attempt-identity'),
+            'the artifact is of another commit': (
+                lambda: self.data[self.ARTIFACTS]['artifacts'][0]['workflow_run'].update(head_sha=OTHER),
+                'artifact-run'),
+            'the evidence names another commit': (lambda: self.payloads[301].update(source=OTHER),
+                                                  'evidence-identity'),
+            'the evidence names another attempt': (lambda: self.payloads[301].update(attempt=2), 'evidence-identity'),
+            'the job is listed under another attempt': (lambda: self.listed(1, 'linux').update(run_attempt=2),
+                                                        'job-identity'),
+            'the job ran on a runner of another group': (
+                lambda: self.listed(1, 'linux').update(runner_group_id=2, runner_group_name='Default'), 'job-runner'),
+        }
+        for name, (change, code) in cases.items():
+            with self.subTest(case=name):
+                self.setUp()
+                change()
+                self.assertEqual(self.decide(), code)
+
+
 class ChangedInputs(Gate):
     def test_a_workflow_manifest_or_pin_file_identity_that_differs(self):
         for path in ('.github/workflows/ci.yml', 'dev.json', 'pins/companions.json'):
