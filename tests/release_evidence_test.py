@@ -3566,6 +3566,7 @@ class ReuseCLI(unittest.TestCase):
 ANCESTOR = 'b' * 40
 OLDER = 'e' * 40    # an older commit of the release commit's history
 OUTSIDE = 'd' * 40  # a commit on main the release commit does not hold
+LATER = 'f0' * 20   # a commit of the release commit's history after the ancestor
 PLAN = '9' * 64
 HISTORY = 'actions/workflows/9/runs?branch=main&created=%3E%3D2026-09-25T12:00:00Z&per_page=100&page=1'
 TABLE_RUNTIME = {'runner': {'ImageOS': 'ubuntu24', 'ImageVersion': '20261020.1', 'RUNNER_OS': 'Linux',
@@ -3677,14 +3678,17 @@ def route_world(table_at=ANCESTOR, parts=2, plan_base=ANCESTOR):
 
 class AncestorRoute(unittest.TestCase):
     """decide() over a workflow with an ancestor route, git's answers fixed: the release commit SHA
-    holds ANCESTOR and OLDER in its history and not OUTSIDE, and TREES are their files."""
+    holds LATER, ANCESTOR and OLDER in its history, in that order on its first-parent line, and not
+    OUTSIDE, and TREES are their files."""
 
     def setUp(self):
         self.data = route_world()
         self.config = copy.deepcopy(ROUTE_CONFIG)
-        self.history = {SHA, ANCESTOR, OLDER}
+        self.history = {SHA, LATER, ANCESTOR, OLDER}
         self.trees = copy.deepcopy(TREES)
+        self.trees[LATER] = dict(RELEASE_TREE, **{'.github/ci-evidence.json': '0' * 40})
         for name, target in (('is_ancestor', lambda sha, of: sha in self.history and of == SHA),
+                             ('first_parent_line', lambda of: [SHA, LATER, ANCESTOR, OLDER] if of == SHA else [of]),
                              ('inputs_at', self.inputs_at), ('history_complete', lambda: None)):
             patcher = patch.object(e, name, side_effect=target)
             patcher.start()
@@ -3739,6 +3743,7 @@ class AncestorRoute(unittest.TestCase):
         self.assertEqual((trail['route'], trail['ancestor'], trail['run_id'], trail['event']),
                          ('ancestor', ANCESTOR, 100, 'schedule'))
         self.assertEqual(trail['release_commit']['code'], 'run-missing')
+        self.assertEqual(trail['created_at'], '2026-10-25T04:00:00Z')
         self.assertEqual((trail['history']['applicable'], trail['history']['runs_in_history']), (1, 1))
         self.assertEqual(trail['planner'], {path: RELEASE_TREE[path] for path in ROUTE['planner']})
         self.assertEqual(sorted(trail['jobs']), ['shard-1', 'shard-2'])
@@ -3777,6 +3782,20 @@ class AncestorRoute(unittest.TestCase):
                              conclusion='failure'))
         self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
 
+    def test_a_table_at_an_earlier_commit_that_did_not_pass_blocks_nothing_whenever_it_started(self):
+        # The commit's place on the line orders tables, not an attempt's start: a run at OLDER, before the
+        # ancestor, that started after the ancestor's table (a re-run, say) is neither selected nor a block.
+        for event, status, conclusion in (('workflow_dispatch', 'completed', 'failure'),
+                                          ('workflow_dispatch', 'completed', 'cancelled'),
+                                          ('repository_dispatch', 'completed', 'failure')):
+            with self.subTest(event=event, conclusion=conclusion):
+                self.data = route_world()
+                self.add_table(a_run(110, 9, '.github/workflows/table.yml', OLDER, event, '2026-10-25T08:00:00Z',
+                                     status=status, conclusion=conclusion))
+                self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+                self.assertEqual((self.record['workflows']['table']['ancestor'],
+                                  self.record['workflows']['table']['run_id']), (ANCESTOR, 100))
+
     # --- refused ----------------------------------------------------------------------------
 
     def test_a_table_at_a_commit_that_is_not_an_ancestor_is_not_evidence(self):
@@ -3796,13 +3815,39 @@ class AncestorRoute(unittest.TestCase):
             run.update(created_at='2026-10-23T11:00:00Z', run_started_at='2026-10-23T11:00:00Z')
         self.refuses('run-age')
 
-    def test_a_newer_table_in_the_history_that_did_not_pass_refuses(self):
-        for conclusion in ('failure', 'cancelled'):
-            with self.subTest(conclusion=conclusion):
+    def test_a_table_at_a_later_commit_that_did_not_pass_refuses_whenever_it_started(self):
+        # The nightly at LATER failed; the ancestor's table attempt started after it (a re-run of the
+        # ancestor's failed jobs, say) or before it. Either way the table at the later commit is the one
+        # selected, whatever its result: a re-run of an older table cannot pass over it.
+        for started in ('2026-10-25T03:00:00Z', '2026-10-25T06:00:00Z'):
+            for conclusion in ('failure', 'cancelled'):
+                with self.subTest(started=started, conclusion=conclusion):
+                    self.data = route_world()
+                    self.add_table(a_run(131, 9, '.github/workflows/table.yml', LATER, 'schedule', started,
+                                         conclusion=conclusion))
+                    self.refuses('run-result', 'run 131 attempt 1: completed ' + conclusion)
+                    self.assertEqual(self.record['workflows']['table']['ancestor'], LATER)
+
+    def test_a_run_of_another_trigger_at_a_later_commit_that_did_not_pass_refuses_whenever_it_started(self):
+        for started in ('2026-10-25T03:00:00Z', '2026-10-25T06:00:00Z'):
+            with self.subTest(started=started):
                 self.data = route_world()
-                self.add_table(a_run(110, 9, '.github/workflows/table.yml', OLDER, 'workflow_dispatch',
-                                     '2026-10-25T08:00:00Z', conclusion=conclusion))
-                self.refuses('run-result', 'run 110 attempt 1: completed ' + conclusion)
+                self.add_table(a_run(131, 9, '.github/workflows/table.yml', LATER, 'repository_dispatch', started,
+                                     conclusion='failure'))
+                self.refuses('run-newer-failed', '131 (repository_dispatch, failure, at %s)' % LATER)
+        # A later run of another trigger that passed is not evidence, and blocks nothing.
+        self.data = route_world()
+        self.add_table(a_run(131, 9, '.github/workflows/table.yml', LATER, 'repository_dispatch', '2026-10-25T03:00:00Z'))
+        self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+        self.assertEqual(self.record['workflows']['table']['ancestor'], ANCESTOR)
+
+    def test_a_table_created_before_the_limit_refuses_though_its_latest_attempt_is_recent(self):
+        # A re-run of the whole table at the ancestor: its latest attempt (and every job of it) started
+        # eight hours ago, but the run was created 49 hours ago.
+        for run in (self.data['actions/runs/100'], self.data[HISTORY]['workflow_runs'][0],
+                    self.data[runs_at(9, ANCESTOR)]['workflow_runs'][0]):
+            run.update(created_at='2026-10-23T11:00:00Z')
+        self.refuses('run-age', 'table run 100 at the ancestor %s was created 49.0 hours ago' % ANCESTOR)
 
     def test_a_newer_table_at_the_ancestor_that_did_not_pass_refuses(self):
         self.add_table(a_run(110, 9, '.github/workflows/table.yml', ANCESTOR, 'schedule', '2026-10-25T08:00:00Z',
@@ -4069,6 +4114,11 @@ class AncestorHistory(unittest.TestCase):
         self.assertFalse(e.is_ancestor(self.side, merge))
         self.assertTrue(e.is_ancestor(second, merge))
         self.assertTrue(e.is_ancestor(first, merge))
+        # The line, newest first, without the merge's other parent.
+        self.assertEqual(e.first_parent_line(merge), [merge, second, first])
+        with self.assertRaises(e.Refusal) as caught:
+            e.first_parent_line('main')
+        self.assertEqual(caught.exception.code, 'ancestor-history')
         with self.assertRaises(e.Refusal) as caught:
             e.is_ancestor('main', second)
         self.assertEqual(caught.exception.code, 'ancestor-history')
