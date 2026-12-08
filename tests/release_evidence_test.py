@@ -4060,6 +4060,15 @@ class AncestorHistory(unittest.TestCase):
         self.assertFalse(e.is_ancestor(second, first))
         self.assertFalse(e.is_ancestor(self.side, second))
         self.assertFalse(e.is_ancestor('f' * 40, second))
+        # A merge's other parent is git's ancestor, but not on the first-parent line the branch passed through.
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '-q', '--no-ff', '-s', 'ours',
+                 '-m', 'merge', 'side')
+        merge = self.git('rev-parse', 'HEAD').strip()
+        self.assertEqual(subprocess.run(['git', 'merge-base', '--is-ancestor', self.side, merge], cwd=self.root,
+                                        env=self.env).returncode, 0)
+        self.assertFalse(e.is_ancestor(self.side, merge))
+        self.assertTrue(e.is_ancestor(second, merge))
+        self.assertTrue(e.is_ancestor(first, merge))
         with self.assertRaises(e.Refusal) as caught:
             e.is_ancestor('main', second)
         self.assertEqual(caught.exception.code, 'ancestor-history')

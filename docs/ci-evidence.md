@@ -733,9 +733,12 @@ commit, where there is one, is verified exactly as before.
 **The table at the ancestor.** The release checkout must hold the commit's whole history
 (`fetch-depth: 0`), or `ancestor-history`. The gate lists the workflow's runs on the trusted branch
 created in the last 30 days (GitHub re-runs a run up to 30 days after it was created, so an older run
-has no attempt that started since) and keeps those at the release commit or one of its ancestors, by
-`git merge-base --is-ancestor` in the checkout. A run at a commit outside that history tests code the
-release does not hold: it is neither evidence nor a block, and the decision record lists its commit.
+has no attempt that started since) and keeps those at the release commit or on its first-parent line
+(`git rev-list --first-parent` in the checkout): the commits the trusted branch itself passed through.
+A commit reached only through a merge's other parent does not count, though git calls it an ancestor:
+a run reporting the branch's name there (from a tag named like the branch, say) tested code the
+branch never held. A run at a commit outside that line tests code the release does not hold: it is
+neither evidence nor a block, and the decision record lists its commit.
 Over the runs in the history, selection is [as at one commit](#selection): none may be unfinished
 (`run-unfinished`), the selected run is the applicable one whose latest attempt started last whatever
 its result, and none that started after it may have failed (`run-newer-failed`); none at all is
