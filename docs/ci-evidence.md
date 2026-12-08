@@ -739,13 +739,27 @@ A commit reached only through a merge's other parent does not count, though git 
 a run reporting the branch's name there (from a tag named like the branch, say) tested code the
 branch never held. A run at a commit outside that line tests code the release does not hold: it is
 neither evidence nor a block, and the decision record lists its commit.
-Over the runs in the history, selection is [as at one commit](#selection): none may be unfinished
-(`run-unfinished`), the selected run is the applicable one whose latest attempt started last whatever
-its result, and none that started after it may have failed (`run-newer-failed`); none at all is
-`ancestor-missing`. The selected run is then verified at its own commit as a run at the release
-commit is, under the release commit's configuration: every job and artifact, the age limit, the
+Over the runs in the history, the commit's place on the first-parent line orders runs, and an
+attempt's start orders them only at one commit, so that a re-run of an older table cannot pass over a
+later commit's:
+
+1. none may be unfinished (`run-unfinished`); none applicable at all is `ancestor-missing`;
+2. the selected run is at the latest commit of the line that has an applicable run, and there it is
+   the applicable one whose latest attempt started last, [as at one commit](#selection), whatever its
+   result;
+3. any scanned run at a later commit of the line, up to and including the release commit, that did
+   not succeed, whenever it started, and any at the selected commit whose latest attempt started
+   after the selected one's and did not succeed: `run-newer-failed`. A run at an earlier commit
+   blocks nothing, whatever its result and whenever it started.
+
+The table's age is its run's, from when the run was created (its first attempt), not from its
+latest attempt: older than `max_age_hours` is `run-age`. A re-run tests the ancestor's code again but
+does not make an old table new; dispatch the table on the trusted branch instead. The selected run is
+then verified at its own commit as a run at the release commit is, under the release commit's
+configuration: every job and artifact, the age limit of the attempts its evidence was taken from, the
 profiles and pins, the identity policy of that commit's manifest and actions. Its evidence must
-record that commit and that commit's inputs (`input-identity`).
+record that commit and that commit's inputs (`input-identity`). The decision record keeps the run's
+`created_at` beside the history scan.
 
 **The planner.** Every `planner` path must have the same git object id at the ancestor and at the
 release commit, or `ancestor-planner-changed`: the delta is planned by the release commit's planner,
