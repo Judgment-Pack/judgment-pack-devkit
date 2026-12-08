@@ -3561,5 +3561,530 @@ class ReuseCLI(unittest.TestCase):
                 self.assertIn('capture refused: ' + code, result.stderr)
 
 
+# --- the ancestor route (docs/ci-evidence.md#the-ancestor-route) ---------------------------------
+
+ANCESTOR = 'b' * 40
+OLDER = 'e' * 40    # an older commit of the release commit's history
+OUTSIDE = 'd' * 40  # a commit on main the release commit does not hold
+PLAN = '9' * 64
+HISTORY = 'actions/workflows/9/runs?branch=main&created=%3E%3D2026-09-25T12:00:00Z&per_page=100&page=1'
+TABLE_RUNTIME = {'runner': {'ImageOS': 'ubuntu24', 'ImageVersion': '20261020.1', 'RUNNER_OS': 'Linux',
+                            'RUNNER_ARCH': 'X64', 'os_release': 'f' * 64}, 'tools': {'node': 'v22.0.0'}}
+ROUTE = {'delta': 'table-delta', 'path': '.github/workflows/delta.yml', 'name': 'Delta',
+         'planner': ['.github/workflows/delta.yml', 'scripts/plan.mjs'],
+         'plan_job': {'name': 'plan', 'job_id': 'plan', 'labels': ['ubuntu-latest'], 'profile': 'table'},
+         'part_jobs': {'name': 'part {part} of {parts}', 'job_id': 'rows', 'labels': ['ubuntu-latest'],
+                       'profile': 'table'},
+         'result_job': 'every part'}
+ROUTE_CONFIG = {
+    'schema': 2, 'repository': REPO, 'branch': 'main', 'max_age_hours': 48, 'inputs': [],
+    'profiles': {'table': {'platform': {'RUNNER_OS': 'Linux', 'RUNNER_ARCH': 'X64'}, 'compare': 'pins',
+                           'tools': {'node': ['node', '--version']}, 'pins': {'node': 'v22.0.0'}}},
+    'workflows': {'table': {
+        'path': '.github/workflows/table.yml', 'name': 'Table', 'events': ['workflow_dispatch', 'schedule'],
+        'jobs': {'shard-%d' % n: {'name': 'shard %d of 2' % n, 'job_id': 'full', 'labels': ['ubuntu-latest'],
+                                  'profile': 'table', 'checks': []} for n in (1, 2)},
+        'ancestor': ROUTE}}}
+# Each commit's tree: the release commit's inputs, and the planner, the same at the ancestor; the
+# configuration differs there, so the ancestor's evidence is held to the ancestor's own inputs.
+RELEASE_TREE = {'.github/ci-evidence.json': '1' * 40, '.github/workflows/delta.yml': '6' * 40,
+                '.github/workflows/table.yml': '2' * 40, 'dev.json': '3' * 40,
+                'scripts/dev/release_evidence.py': '5' * 40, 'scripts/plan.mjs': '4' * 40}
+TREES = {SHA: RELEASE_TREE, ANCESTOR: dict(RELEASE_TREE, **{'.github/ci-evidence.json': '7' * 40}),
+         OLDER: dict(RELEASE_TREE, **{'.github/ci-evidence.json': '8' * 40})}
+RELEASE_INPUTS = {path: RELEASE_TREE[path] for path in RELEASE_TREE if path != 'scripts/plan.mjs'}
+
+
+def runs_at(workflow_id, sha):
+    return 'actions/workflows/%d/runs?head_sha=%s&per_page=100&page=1' % (workflow_id, sha)
+
+
+def a_run(run_id, workflow_id, path, sha, event, started, **changes):
+    return dict({'id': run_id, 'run_attempt': 1, 'event': event, 'head_branch': 'main', 'head_sha': sha,
+                 'workflow_id': workflow_id, 'path': path, 'status': 'completed', 'conclusion': 'success',
+                 'pull_requests': [], 'created_at': started, 'run_started_at': started, 'updated_at': started,
+                 'repository': {'id': REPO_ID, 'full_name': REPO},
+                 'head_repository': {'id': REPO_ID, 'full_name': REPO}}, **changes)
+
+
+def a_job(run, number, name, workflow_name, started, conclusion='success'):
+    return dict(HOSTED, id=run['id'] * 10 + number, name=name, run_id=run['id'], run_attempt=1,
+                head_sha=run['head_sha'], head_branch='main', workflow_name=workflow_name, status='completed',
+                conclusion=conclusion, labels=['ubuntu-latest'], started_at=started, completed_at=started[:-6] + '50:00Z')
+
+
+def put_run(data, run, jobs, evidence_of):
+    """The run, its jobs and an artifact for each job evidence_of gives a payload."""
+    data['actions/runs/%d' % run['id']] = run
+    data['actions/runs/%d/attempts/1/jobs?per_page=100&page=1' % run['id']] = {'total_count': len(jobs), 'jobs': jobs}
+    artifacts = []
+    for job in jobs:
+        found = evidence_of(job)
+        if found is None:
+            continue
+        name, payload = found
+        artifact = {'id': job['id'] + 5000, 'name': name, 'expired': False, 'created_at': job['started_at'][:-6] + '49:00Z',
+                    'workflow_run': {'id': run['id'], 'head_sha': run['head_sha'], 'head_branch': 'main',
+                                     'repository_id': REPO_ID, 'head_repository_id': REPO_ID}}
+        pack(data, artifact, payload)
+        artifacts.append(artifact)
+    data['actions/runs/%d/artifacts?per_page=100&page=1' % run['id']] = {'total_count': len(artifacts),
+                                                                         'artifacts': artifacts}
+
+
+def route_world(table_at=ANCESTOR, parts=2, plan_base=ANCESTOR):
+    """The accepted case: no table run at the release commit, a nightly table at the ancestor eight hours
+    ago, and the delta run at the release commit two hours ago, planned from the ancestor in two parts."""
+    workflow = ROUTE_CONFIG['workflows']['table']
+    data = {'': {'id': REPO_ID, 'full_name': REPO, 'default_branch': 'main'},
+            'git/ref/tags/v1.2.3': {'ref': 'refs/tags/v1.2.3', 'object': {'type': 'tag', 'sha': TAG_OBJECT}},
+            'git/tags/' + TAG_OBJECT: {'object': {'type': 'commit', 'sha': SHA}},
+            'actions/workflows/table.yml': {'id': 9, 'name': 'Table', 'path': workflow['path'], 'state': 'active'},
+            'actions/workflows/delta.yml': {'id': 19, 'name': 'Delta', 'path': ROUTE['path'], 'state': 'active'}}
+    table = a_run(100, 9, workflow['path'], table_at, 'schedule', '2026-10-25T04:00:00Z')
+    data[runs_at(9, SHA)] = {'total_count': 0, 'workflow_runs': []}
+    data[runs_at(9, table_at)] = {'total_count': 1, 'workflow_runs': [table]}
+    data[HISTORY] = {'total_count': 1, 'workflow_runs': [table]}
+    at = dict(SOURCE, source=table_at, inputs={path: TREES[table_at][path] for path in RELEASE_INPUTS})
+    shards = [a_job(table, n, 'shard %d of 2' % n, 'Table', '2026-10-25T04:00:05Z') for n in (1, 2)]
+    put_run(data, table, shards, lambda job: ('ci-evidence-table-shard-%d-1' % (job['id'] % 10), e.evidence(
+        at, 'table', workflow, 'shard-%d' % (job['id'] % 10), 100, 1, 'schedule', 'main', TABLE_RUNTIME, {})))
+    delta = a_run(200, 19, ROUTE['path'], SHA, 'workflow_dispatch', '2026-10-25T10:00:00Z')
+    data[runs_at(19, SHA)] = {'total_count': 1, 'workflow_runs': [delta]}
+    release = dict(SOURCE, inputs=dict(RELEASE_INPUTS))
+
+    def recorded(job_key, part):
+        return e.evidence(release, 'table-delta', ROUTE, job_key, 200, 1, 'workflow_dispatch', 'main',
+                          TABLE_RUNTIME, {}, None, None,
+                          {'delta': {'base': plan_base, 'plan': PLAN, 'parts': parts, 'part': part}})
+    jobs = [a_job(delta, 0, 'plan', 'Delta', '2026-10-25T10:00:05Z')]
+    jobs += [a_job(delta, n, 'part %d of %d' % (n, parts), 'Delta', '2026-10-25T10:01:00Z') for n in range(1, parts + 1)]
+    if not parts:
+        jobs.append(dict(a_job(delta, 8, 'part ${{ matrix.part }} of 0', 'Delta', '2026-10-25T10:01:00Z', 'skipped'),
+                         runner_group_id=None, runner_group_name=None))
+    jobs.append(a_job(delta, 9, 'every part', 'Delta', '2026-10-25T10:30:00Z'))
+
+    def delta_evidence(job):
+        number = job['id'] % 10
+        if job['name'] == 'plan':
+            return 'ci-evidence-table-delta-plan-1', recorded('plan', None)
+        if job['name'].startswith('part %d of' % number) and job['conclusion'] == 'success':
+            return 'ci-evidence-table-delta-part-%d-1' % number, recorded('part-%d' % number, number)
+        return None
+    put_run(data, delta, jobs, delta_evidence)
+    return data
+
+
+class AncestorRoute(unittest.TestCase):
+    """decide() over a workflow with an ancestor route, git's answers fixed: the release commit SHA
+    holds ANCESTOR and OLDER in its history and not OUTSIDE, and TREES are their files."""
+
+    def setUp(self):
+        self.data = route_world()
+        self.config = copy.deepcopy(ROUTE_CONFIG)
+        self.history = {SHA, ANCESTOR, OLDER}
+        self.trees = copy.deepcopy(TREES)
+        for name, target in (('is_ancestor', lambda sha, of: sha in self.history and of == SHA),
+                             ('inputs_at', self.inputs_at), ('history_complete', lambda: None)):
+            patcher = patch.object(e, name, side_effect=target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def inputs_at(self, paths, sha, code):
+        tree = self.trees.get(sha, {})
+        if any(path not in tree for path in paths):
+            raise e.Refusal(code, 'not at ' + sha)
+        return {path: tree[path] for path in paths}
+
+    def decide(self):
+        self.api = FakeAPI(self.data)
+        record = {'workflows': {}, 'mode': 'publication'}
+        e.decide(self.api, self.config, dict(SOURCE, inputs=dict(RELEASE_INPUTS)), 'v1.2.3', NOW, record)
+        self.record = record
+        if record['decision'] == 'reuse':
+            self.assertIsNone(record['refusal'])
+            return 'reuse'
+        self.assertEqual(record['decision'], 'refuse')
+        return record['refusal']['code']
+
+    def refuses(self, code, detail=None):
+        self.assertEqual(self.decide(), code, self.record.get('refusal'))
+        if detail:
+            self.assertIn(detail, self.record['refusal']['detail'])
+
+    def change(self, run_id, job_name, change):
+        listing = self.data['actions/runs/%d/artifacts?per_page=100&page=1' % run_id]['artifacts']
+        job = next(job for job in self.data['actions/runs/%d/attempts/1/jobs?per_page=100&page=1' % run_id]['jobs']
+                   if job['name'] == job_name)
+        artifact = next(item for item in listing if item['id'] == job['id'] + 5000)
+        with zipfile.ZipFile(io.BytesIO(self.data['actions/artifacts/%d/zip' % artifact['id']])) as archive:
+            payload = json.loads(archive.read('evidence.json'))
+        change(payload)
+        pack(self.data, artifact, payload)
+
+    def add_table(self, run):
+        """Another table run, listed in the history and at its commit, readable by id."""
+        for key in (HISTORY, runs_at(9, run['head_sha'])):
+            listing = self.data.setdefault(key, {'total_count': 0, 'workflow_runs': []})
+            listing['workflow_runs'].append(run)
+            listing['total_count'] = len(listing['workflow_runs'])
+        self.data['actions/runs/%d' % run['id']] = run
+        return run
+
+    # --- accepted ---------------------------------------------------------------------------
+
+    def test_a_table_at_an_ancestor_and_the_delta_since_are_reused_and_recorded(self):
+        self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+        trail = self.record['workflows']['table']
+        self.assertEqual((trail['route'], trail['ancestor'], trail['run_id'], trail['event']),
+                         ('ancestor', ANCESTOR, 100, 'schedule'))
+        self.assertEqual(trail['release_commit']['code'], 'run-missing')
+        self.assertEqual((trail['history']['applicable'], trail['history']['runs_in_history']), (1, 1))
+        self.assertEqual(trail['planner'], {path: RELEASE_TREE[path] for path in ROUTE['planner']})
+        self.assertEqual(sorted(trail['jobs']), ['shard-1', 'shard-2'])
+        delta = trail['delta']
+        self.assertEqual((delta['run_id'], delta['base'], delta['plan'], delta['parts']), (200, ANCESTOR, PLAN, 2))
+        self.assertEqual(sorted(delta['jobs']), ['part-1', 'part-2', 'plan'])
+        self.assertEqual(e.taken(self.record), 'table run 100 attempt 1 at the ancestor %s, with delta run 200 '
+                                               'attempt 1' % ANCESTOR)
+
+    def test_a_table_at_the_release_commit_is_taken_as_before_and_no_history_is_read(self):
+        self.data = route_world(table_at=SHA)
+        self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+        self.assertNotIn('route', self.record['workflows']['table'])
+        self.assertNotIn(HISTORY, self.api.calls)
+        self.assertFalse([call for call in self.api.calls if 'workflows/19/' in call])
+
+    def test_a_plan_with_no_part_passes_with_its_matrix_job_skipped(self):
+        self.data = route_world(parts=0)
+        self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+        self.assertEqual(self.record['workflows']['table']['delta']['parts'], 0)
+        skipped = self.data['actions/runs/200/attempts/1/jobs?per_page=100&page=1']['jobs'][1]
+        skipped['conclusion'] = 'success'
+        self.refuses('job-coverage')
+
+    def test_a_table_at_a_commit_outside_the_history_neither_counts_nor_blocks(self):
+        for status, conclusion in (('completed', 'failure'), ('in_progress', None), ('completed', 'success')):
+            with self.subTest(status=status, conclusion=conclusion):
+                self.data = route_world()
+                self.add_table(a_run(110, 9, '.github/workflows/table.yml', OUTSIDE, 'schedule', '2026-10-25T09:00:00Z',
+                                     status=status, conclusion=conclusion))
+                self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+                self.assertEqual(self.record['workflows']['table']['history']['commits_outside_history'], [OUTSIDE])
+
+    def test_an_older_table_in_the_history_that_failed_blocks_nothing(self):
+        self.add_table(a_run(90, 9, '.github/workflows/table.yml', OLDER, 'schedule', '2026-10-24T04:00:00Z',
+                             conclusion='failure'))
+        self.assertEqual(self.decide(), 'reuse', self.record['refusal'])
+
+    # --- refused ----------------------------------------------------------------------------
+
+    def test_a_table_at_a_commit_that_is_not_an_ancestor_is_not_evidence(self):
+        self.history.discard(ANCESTOR)
+        self.refuses('ancestor-missing', 'or at an ancestor of it')
+        self.assertEqual(self.record['workflows']['table']['history']['commits_outside_history'], [ANCESTOR])
+
+    def test_a_shallow_checkout_refuses(self):
+        def shallow():
+            raise e.Refusal('ancestor-history', 'shallow')
+        with patch.object(e, 'history_complete', side_effect=shallow):
+            self.refuses('ancestor-history')
+
+    def test_a_table_older_than_the_limit_refuses(self):
+        for run in (self.data['actions/runs/100'], self.data[HISTORY]['workflow_runs'][0],
+                    self.data[runs_at(9, ANCESTOR)]['workflow_runs'][0]):
+            run.update(created_at='2026-10-23T11:00:00Z', run_started_at='2026-10-23T11:00:00Z')
+        self.refuses('run-age')
+
+    def test_a_newer_table_in_the_history_that_did_not_pass_refuses(self):
+        for conclusion in ('failure', 'cancelled'):
+            with self.subTest(conclusion=conclusion):
+                self.data = route_world()
+                self.add_table(a_run(110, 9, '.github/workflows/table.yml', OLDER, 'workflow_dispatch',
+                                     '2026-10-25T08:00:00Z', conclusion=conclusion))
+                self.refuses('run-result', 'run 110 attempt 1: completed ' + conclusion)
+
+    def test_a_newer_table_at_the_ancestor_that_did_not_pass_refuses(self):
+        self.add_table(a_run(110, 9, '.github/workflows/table.yml', ANCESTOR, 'schedule', '2026-10-25T08:00:00Z',
+                             conclusion='failure'))
+        self.refuses('run-result', 'run 110')
+
+    def test_a_table_running_in_the_history_refuses(self):
+        self.add_table(a_run(110, 9, '.github/workflows/table.yml', OLDER, 'workflow_dispatch', '2026-10-25T08:00:00Z',
+                             status='in_progress', conclusion=None))
+        self.refuses('run-unfinished', '[110]')
+
+    def test_another_refusal_at_the_release_commit_stands(self):
+        self.data = route_world(table_at=SHA)
+        self.data['actions/runs/100']['conclusion'] = 'failure'
+        self.refuses('run-result')
+        self.assertNotIn(HISTORY, self.api.calls)
+
+    def test_a_changed_planner_refuses(self):
+        self.trees[SHA]['scripts/plan.mjs'] = '0' * 40
+        self.refuses('ancestor-planner-changed', "['scripts/plan.mjs']")
+        del self.trees[ANCESTOR]['scripts/plan.mjs']
+        self.refuses('ancestor-planner-changed')
+
+    def test_ancestor_evidence_is_held_to_the_ancestors_own_inputs(self):
+        self.change(100, 'shard 2 of 2', lambda payload: payload.update(inputs=dict(RELEASE_INPUTS)))
+        self.refuses('input-identity')
+        self.data = route_world()
+        self.change(100, 'shard 1 of 2', lambda payload: payload.update(source=SHA))
+        self.refuses('evidence-identity')
+
+    def test_no_delta_run_refuses_and_names_the_base_to_dispatch(self):
+        self.data[runs_at(19, SHA)] = {'total_count': 0, 'workflow_runs': []}
+        self.refuses('delta-missing', 'dispatch it on main with base ' + ANCESTOR)
+        self.assertIn('.github/workflows/delta.yml', self.record['refusal']['detail'])
+        self.assertEqual(self.record['workflows']['table']['ancestor'], ANCESTOR)
+
+    def test_a_delta_run_that_failed_or_is_running_refuses(self):
+        for run in (self.data['actions/runs/200'], self.data[runs_at(19, SHA)]['workflow_runs'][0]):
+            run['conclusion'] = 'failure'
+        self.refuses('run-result', 'the delta run of .github/workflows/delta.yml')
+        self.data = route_world()
+        self.data[runs_at(19, SHA)]['workflow_runs'][0].update(status='in_progress', conclusion=None)
+        self.refuses('run-unfinished')
+
+    def test_a_newer_delta_run_that_failed_refuses(self):
+        newer = a_run(201, 19, ROUTE['path'], SHA, 'workflow_dispatch', '2026-10-25T11:00:00Z', conclusion='failure')
+        self.data[runs_at(19, SHA)]['workflow_runs'].append(newer)
+        self.data[runs_at(19, SHA)]['total_count'] = 2
+        self.data['actions/runs/201'] = newer
+        self.refuses('run-result', 'run 201')
+
+    def test_a_delta_run_at_another_commit_refuses(self):
+        self.data[runs_at(19, SHA)]['workflow_runs'][0]['head_sha'] = OTHER
+        self.refuses('run-sha')
+        self.data = route_world()
+        self.change(200, 'part 1 of 2', lambda payload: payload.update(source=OTHER))
+        self.refuses('evidence-identity')
+
+    def test_a_delta_planned_from_another_base_refuses(self):
+        # An empty plan from the release commit itself, or from another commit, is the case to close: no
+        # part would say otherwise.
+        for base in (SHA, OLDER):
+            with self.subTest(base=base):
+                self.data = route_world(parts=0, plan_base=base)
+                self.refuses('delta-base', 'the plan job planned from %s, not from the ancestor %s' % (base, ANCESTOR))
+        self.data = route_world(plan_base=OLDER)
+        self.refuses('delta-base', 'the plan job planned from')
+        self.data = route_world()
+        self.change(200, 'part 2 of 2', lambda payload: payload['delta'].update(base=OLDER))
+        self.refuses('delta-base', 'part 2 of 2')
+
+    def test_a_part_that_ran_another_plan_refuses(self):
+        self.change(200, 'part 2 of 2', lambda payload: payload['delta'].update(plan='8' * 64))
+        self.refuses('delta-plan', 'part 2 of 2 ran the plan')
+        self.data = route_world()
+        self.change(200, 'part 1 of 2', lambda payload: payload['delta'].update(part=2))
+        self.refuses('delta-plan')
+        self.data = route_world()
+        self.change(200, 'plan', lambda payload: payload['delta'].update(parts=3))
+        self.refuses('job-coverage', 'part 3 of 3')
+
+    def test_a_missing_part_or_result_job_refuses(self):
+        for name in ('part 2 of 2', 'every part', 'plan'):
+            with self.subTest(name=name):
+                self.data = route_world()
+                listing = self.data['actions/runs/200/attempts/1/jobs?per_page=100&page=1']
+                listing['jobs'] = [job for job in listing['jobs'] if job['name'] != name]
+                listing['total_count'] = len(listing['jobs'])
+                self.refuses('job-coverage')
+
+    def test_a_part_without_its_evidence_refuses(self):
+        listing = self.data['actions/runs/200/artifacts?per_page=100&page=1']
+        listing['artifacts'] = [item for item in listing['artifacts'] if item['name'] != 'ci-evidence-table-delta-part-2-1']
+        listing['total_count'] = len(listing['artifacts'])
+        self.refuses('artifact-coverage')
+
+    def test_a_delta_job_with_a_tool_that_is_not_its_pin_refuses(self):
+        self.change(200, 'part 1 of 2', lambda payload: payload['runtime']['tools'].update(node='v21.0.0'))
+        self.refuses('runtime-identity')
+
+    def test_a_run_at_the_commit_that_appears_during_the_gate_refuses(self):
+        listings = iter([{'total_count': 0, 'workflow_runs': []}])
+        late = a_run(120, 9, '.github/workflows/table.yml', SHA, 'workflow_dispatch', '2026-10-25T11:59:00Z',
+                     status='queued', conclusion=None)
+        self.data[runs_at(9, SHA)] = lambda: next(listings, {'total_count': 1, 'workflow_runs': [late]})
+        self.refuses('final-latest-changed', 'run-unfinished at the commit')
+
+
+class AncestorCapture(unittest.TestCase):
+    """capture_delta() in a delta run's jobs, the runner's resolution fixed."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='delta-capture-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        (self.root / 'plan.txt').write_bytes(b'row: one\nparts=2\n')
+        self.event = self.root / 'event.json'
+        self.event.write_text(json.dumps({'inputs': {'base': ANCESTOR}}))
+        self.env = {'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_REF': 'refs/heads/main', 'GITHUB_JOB': 'plan',
+                    'GITHUB_WORKFLOW_REF': REPO + '/.github/workflows/delta.yml@refs/heads/main',
+                    'GITHUB_WORKFLOW_SHA': SHA, 'GITHUB_RUN_ID': '200', 'GITHUB_RUN_ATTEMPT': '1',
+                    'GITHUB_EVENT_PATH': str(self.event)}
+        for name, target in (('is_ancestor', lambda sha, of: sha in (ANCESTOR, OLDER) and of == SHA),
+                             ('runtime', lambda profile, variant=None: copy.deepcopy(TABLE_RUNTIME))):
+            patcher = patch.object(e, name, side_effect=target)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def capture(self, job='plan', base=ANCESTOR, parts=2, part=None, **env):
+        with patch.dict(os.environ, dict(self.env, **env)):
+            return e.capture_delta(ROUTE_CONFIG, dict(SOURCE, inputs=dict(RELEASE_INPUTS)), 'table-delta', job, base,
+                                   str(self.root / 'plan.txt'), parts, part)
+
+    def refused(self, **changes):
+        with self.assertRaises(e.Refusal) as caught:
+            self.capture(**changes)
+        return caught.exception.code
+
+    def test_the_plan_job_and_a_part_record_the_base_the_plan_and_the_parts(self):
+        plan = hashlib.sha256(b'row: one\nparts=2\n').hexdigest()
+        recorded = self.capture()
+        self.assertEqual((recorded['workflow'], recorded['workflow_path'], recorded['job'], recorded['coverage']),
+                         ('table-delta', '.github/workflows/delta.yml', 'plan', {}))
+        self.assertEqual(recorded['delta'], {'base': ANCESTOR, 'plan': plan, 'parts': 2, 'part': None})
+        recorded = self.capture('part', parts=None, part='2/2', GITHUB_JOB='rows')
+        self.assertEqual((recorded['job'], recorded['delta']), ('part-2', {'base': ANCESTOR, 'plan': plan,
+                                                                          'parts': 2, 'part': 2}))
+
+    def test_a_base_that_is_not_the_dispatched_ancestor_refuses(self):
+        # OLDER is an ancestor too, but the run was dispatched with ANCESTOR.
+        self.assertEqual(self.refused(base=OLDER), 'capture-delta')
+        self.event.write_text(json.dumps({'inputs': {}}))
+        self.assertEqual(self.refused(), 'capture-delta')
+        self.event.write_text(json.dumps({'inputs': {'base': SHA}}))
+        self.assertEqual(self.refused(base=SHA), 'capture-delta')
+        self.event.write_text(json.dumps({'inputs': {'base': OUTSIDE}}))
+        self.assertEqual(self.refused(base=OUTSIDE), 'capture-delta')
+
+    def test_another_event_job_or_workflow_refuses(self):
+        self.assertEqual(self.refused(GITHUB_EVENT_NAME='schedule'), 'capture-event')
+        self.assertEqual(self.refused(GITHUB_REF='refs/heads/feature'), 'capture-ref')
+        self.assertEqual(self.refused(GITHUB_JOB='rows'), 'capture-job')
+        self.assertEqual(self.refused(GITHUB_WORKFLOW_REF=REPO + '/.github/workflows/table.yml@refs/heads/main'),
+                         'capture-workflow')
+
+    def test_a_part_out_of_range_or_a_plan_with_a_part_refuses(self):
+        for job, parts, part in (('part', None, '3/2'), ('part', None, '0/2'), ('part', 2, '1/2'), ('plan', 2, '1/2'),
+                                 ('plan', None, None), ('other', 2, None)):
+            with self.subTest(job=job, parts=parts, part=part):
+                code = self.refused(job=job, parts=parts, part=part, GITHUB_JOB='rows' if job == 'part' else 'plan')
+                self.assertIn(code, ('capture-delta', 'capture-job'))
+
+
+class AncestorConfiguration(unittest.TestCase):
+    def outcome(self, change):
+        config = copy.deepcopy(ROUTE_CONFIG)
+        change(config)
+        try:
+            e.check_config(config)
+            return 'valid'
+        except e.Refusal as error:
+            return error.code
+
+    def test_the_route_is_valid_and_a_schedule_is_a_trusted_branch_event(self):
+        self.assertEqual(self.outcome(lambda config: None), 'valid')
+        table = lambda config: config['workflows']['table']
+        self.assertEqual(self.outcome(lambda config: table(config).update(events=['pull_request'])), 'config-invalid')
+
+    def test_each_misconfiguration_of_the_route_refuses(self):
+        table = lambda config: config['workflows']['table']
+        route = lambda config: table(config)['ancestor']
+        changes = {
+            'pull_request_reuse': lambda c: table(c).update(events=['push'], pull_request_reuse={'checks': ['x']}),
+            'a job with checks': lambda c: table(c)['jobs']['shard-1'].update(checks=['unit']),
+            'release-runner shards': lambda c: c['profiles']['table'].update(compare='release-runner'),
+            'release-runner parts': lambda c: (c['profiles'].update(other=dict(c['profiles']['table'], compare='release-runner')),
+                                               route(c)['part_jobs'].update(profile='other')),
+            'planner without the delta': lambda c: route(c).update(planner=['scripts/plan.mjs']),
+            'no {parts}': lambda c: route(c)['part_jobs'].update(name='part {part}'),
+            'another brace': lambda c: route(c)['part_jobs'].update(name='part {part} of {parts} {x}'),
+            'plan named as the result': lambda c: route(c).update(result_job='plan'),
+            'plan named as a part': lambda c: route(c)['plan_job'].update(name='part 1 of 2'),
+            'delta key of a workflow': lambda c: route(c).update(delta='table'),
+            'delta of a workflow path': lambda c: route(c).update(path='.github/workflows/table.yml',
+                                                                 planner=['.github/workflows/table.yml']),
+            'unknown member': lambda c: route(c).update(events=['push']),
+            'missing member': lambda c: route(c).pop('planner'),
+            'unknown profile': lambda c: route(c)['plan_job'].update(profile='nothing'),
+        }
+        for name, change in changes.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.outcome(change), 'config-invalid')
+
+    def test_the_delta_workflow_is_an_input_and_its_actions_are_recorded_at_the_release_commit(self):
+        self.assertEqual(e.delta_route(ROUTE_CONFIG, 'table-delta'), ROUTE)
+        self.assertIsNone(e.delta_route(ROUTE_CONFIG, 'table'))
+        self.assertEqual(e.part_name(ROUTE, 3, 12), 'part 3 of 12')
+        self.assertTrue(e.part_pattern(ROUTE['part_jobs']['name']).fullmatch('part 3 of 12'))
+
+
+class AncestorHistory(unittest.TestCase):
+    """is_ancestor, inputs_at and history_complete over a real repository and a shallow clone of it."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='ancestor-history-')
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name) / 'repo'
+        self.root.mkdir()
+        self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1')
+        self.git('init', '-q', '-b', 'main')
+        self.commits = []
+        for text in ('one', 'two'):
+            (self.root / 'plan.mjs').write_text(text)
+            self.git('add', '.')
+            self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', text)
+            self.commits.append(self.git('rev-parse', 'HEAD').strip())
+        self.git('checkout', '-q', '-b', 'side', self.commits[0])
+        (self.root / 'plan.mjs').write_text('side')
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qam', 'side')
+        self.side = self.git('rev-parse', 'HEAD').strip()
+        self.git('checkout', '-q', 'main')
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(['git', *args], cwd=cwd or self.root, env=self.env, check=True, text=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+
+    def test_an_ancestor_the_commit_itself_a_side_commit_and_an_unknown_commit(self):
+        os.chdir(self.root)
+        first, second = self.commits
+        e.history_complete()
+        self.assertTrue(e.is_ancestor(first, second))
+        self.assertTrue(e.is_ancestor(second, second))
+        self.assertFalse(e.is_ancestor(second, first))
+        self.assertFalse(e.is_ancestor(self.side, second))
+        self.assertFalse(e.is_ancestor('f' * 40, second))
+        # A merge's other parent is git's ancestor, but not on the first-parent line the branch passed through.
+        self.git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'merge', '-q', '--no-ff', '-s', 'ours',
+                 '-m', 'merge', 'side')
+        merge = self.git('rev-parse', 'HEAD').strip()
+        self.assertEqual(subprocess.run(['git', 'merge-base', '--is-ancestor', self.side, merge], cwd=self.root,
+                                        env=self.env).returncode, 0)
+        self.assertFalse(e.is_ancestor(self.side, merge))
+        self.assertTrue(e.is_ancestor(second, merge))
+        self.assertTrue(e.is_ancestor(first, merge))
+        with self.assertRaises(e.Refusal) as caught:
+            e.is_ancestor('main', second)
+        self.assertEqual(caught.exception.code, 'ancestor-history')
+        self.assertNotEqual(e.inputs_at(['plan.mjs'], first, 'x'), e.inputs_at(['plan.mjs'], second, 'x'))
+        with self.assertRaises(e.Refusal) as caught:
+            e.inputs_at(['gone.mjs'], first, 'ancestor-planner-changed')
+        self.assertEqual(caught.exception.code, 'ancestor-planner-changed')
+
+    def test_a_shallow_clone_refuses(self):
+        shallow = self.root.parent / 'shallow'
+        self.git('clone', '-q', '--depth', '1', 'file://' + str(self.root), str(shallow), cwd=self.root.parent)
+        os.chdir(shallow)
+        with self.assertRaises(e.Refusal) as caught:
+            e.history_complete()
+        self.assertEqual(caught.exception.code, 'ancestor-history')
+
+
 if __name__ == '__main__':
     unittest.main()
