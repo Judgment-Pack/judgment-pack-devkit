@@ -133,9 +133,10 @@ naming it); `"$comment"` is allowed and ignored in any object whose members are 
 | `profiles.<name>.compare` | `release-runner`: the release job resolves the same profile on its own runner, and the evidence must match it exactly (image, version, OS release, every tool); for a leg on the release job's platform. `pins`: the recorded tools must equal `pins` exactly; for a leg the release job cannot resolve itself (another OS or architecture). `release-os`, under `identity` only: the recorded tools must equal `pins` exactly, and the image name, OS, architecture and OS-release digest must be what the release job resolves for the profile's variant on its own runner; the image version is recorded and never compared. For a leg on the release job's platform whose result does not depend on the image patch version; weaker than `release-runner`, and an explicit choice ([the release-os mode](#the-release-os-mode)) |
 | `profiles.<name>.pins` | tool name to its exact expected output: required for every tool under `pins` and `release-os` (each needs at least one tool), optional under `release-runner`, where it pins a toolchain version on top |
 | `workflows.<key>.path`, `.name` | the workflow file under `.github/workflows/` and its `name:` |
-| `workflows.<key>.events` | `push`, and `workflow_dispatch` if the fresh route dispatches it |
+| `workflows.<key>.events` | `push`, and `workflow_dispatch` if the fresh route dispatches it; `schedule` for a scheduled run on the trusted branch (it runs the default branch's workflow at its tip, and nothing outside the repository starts it) |
 | `workflows.<key>.skipped_jobs` | optional: display names of jobs that must be present and skipped on the trusted branch |
 | `workflows.<key>.pull_request_reuse` | optional: `checks`, the tree-only checks of this workflow a merged pull request's run may cover for a branch job, and optional `environment`, the variables whose values both runs must have had ([pull-request-to-branch reuse](#pull-request-to-branch-reuse)); `events` must hold `push` |
+| `workflows.<key>.ancestor` | optional: the [ancestor route](#the-ancestor-route) for a workflow that is a table (every job's `checks` is `[]`, its profile `pins` or `release-os`, no `pull_request_reuse`): `delta` (the delta's key, naming its artifacts; not a workflow key), `path` and `name` (the delta workflow), `planner` (the paths that decide the delta's plan, the delta workflow among them), `plan_job` and `part_jobs` (`name`, `job_id`, `labels`, `profile`; the parts' `name` holds `{part}` and `{parts}` once each), `result_job` (the display name of the job that passes when every part passed) |
 | `workflows.<key>.jobs.<job key>` | one per job or matrix leg: `name` (the display name the API reports, matrix values included), `job_id` (the key under `jobs:`; legs share it), `labels` (its `runs-on`), `profile`, `checks` (dev.json check names, or `"all"`), optional `optional_skips` and `setup` |
 
 The job key names the artifact, so it is letters, digits, `-` and `_`. The template shows a Linux
@@ -475,6 +476,7 @@ repository metadata, ids, timestamps and tool versions only; command errors are 
 | missing or failed job, matrix leg or check | `job-coverage`, `job-result`, `job-execution`, `attempt-identity`, `artifact-coverage`, `check-coverage` |
 | unexpected skip | `job-skipped`, `job-not-skipped`, `check-result` |
 | newer failed, cancelled or running attempt | `run-result`, `run-unfinished`, `run-newer-failed`, `run-race`, `attempt-changed`, `latest-changed`, `final-latest-changed` |
+| the [ancestor route](#the-ancestor-route): no table in the history, a shallow checkout, a changed planner, a missing delta run, or one of another range or plan | `ancestor-missing`, `ancestor-history`, `ancestor-planner-changed`, `delta-missing`, `delta-base`, `delta-plan` (and the codes above, for the ancestor's run and the delta run) |
 | changed inputs | `input-identity`, `runtime-identity`, `job-runner`, `evidence-identity` |
 | missing, unexpected or changed runner identity | `identity-config`, `identity-missing`, `identity-unexpected`, `identity-changed`, `runtime-identity` |
 | a check reused from a pull request run, admitted again ([reuse](#pull-request-to-branch-reuse)) | `reuse-event`, `reuse-pull-request`, `reuse-run-missing`, `reuse-unfinished`, `reuse-result`, `reuse-job`, `reuse-artifact`, `reuse-evidence`, `reuse-tree`, `reuse-base`, `reuse-inputs`, `reuse-runtime`, `reuse-environment`, `reuse-coverage`, `reuse-age`, `reuse-race`, `reuse-unavailable`, `reuse-changed` |
@@ -487,7 +489,7 @@ repository metadata, ids, timestamps and tool versions only; command errors are 
 `capture-run`, `check-infrastructure`, `check-duplicate`, `check-coverage`, `check-result` and the
 checkout and runner codes above; under the identity policy also `identity-config`,
 `identity-missing` and `identity-unexpected`; with a reuse plan or on a pull request, also
-`capture-plan` and `capture-merge`.
+`capture-plan` and `capture-merge`; in a delta run, also `capture-delta`.
 
 ## Revalidation
 
@@ -716,6 +718,63 @@ reaches it.
 **Savings.** The kit's own workflows do not adopt this, and no timing was measured: this section
 claims no saving. A repository that adopts it records the executed checks and their timings before
 and after, on its own runs.
+
+## The ancestor route
+
+A table that takes hours (a mutation table's shards, say) runs on a schedule on the trusted branch,
+and a pull request runs only the part of it its change can affect. The ancestor route lets a release
+take the newest table in the release commit's history, at most `max_age_hours` old, together with a
+**delta run** at the release commit: the part of the table every change since that table can affect,
+planned once over the whole range by the release commit's own planner. It is configured per workflow
+(`workflows.<key>.ancestor`) and is taken only when the workflow has **no applicable run at the
+release commit** (`run-missing` there). Any other refusal at the commit stands, and a table at the
+commit, where there is one, is verified exactly as before.
+
+**The table at the ancestor.** The release checkout must hold the commit's whole history
+(`fetch-depth: 0`), or `ancestor-history`. The gate lists the workflow's runs on the trusted branch
+created in the last 30 days (GitHub re-runs a run up to 30 days after it was created, so an older run
+has no attempt that started since) and keeps those at the release commit or one of its ancestors, by
+`git merge-base --is-ancestor` in the checkout. A run at a commit outside that history tests code the
+release does not hold: it is neither evidence nor a block, and the decision record lists its commit.
+Over the runs in the history, selection is [as at one commit](#selection): none may be unfinished
+(`run-unfinished`), the selected run is the applicable one whose latest attempt started last whatever
+its result, and none that started after it may have failed (`run-newer-failed`); none at all is
+`ancestor-missing`. The selected run is then verified at its own commit as a run at the release
+commit is, under the release commit's configuration: every job and artifact, the age limit, the
+profiles and pins, the identity policy of that commit's manifest and actions. Its evidence must
+record that commit and that commit's inputs (`input-identity`).
+
+**The planner.** Every `planner` path must have the same git object id at the ancestor and at the
+release commit, or `ancestor-planner-changed`: the delta is planned by the release commit's planner,
+so it must be the planner the ancestor's table ran under. A change to it would decide its own
+selection; dispatch the table at the release commit instead.
+
+**The delta run.** The newest `workflow_dispatch` run of the delta workflow at the release commit on
+the trusted branch, selected and read as any run is (`delta-missing` when there is none; otherwise
+`run-unfinished`, `run-newer-failed`, `run-result`, `run-age`...). The delta workflow takes the input
+`base`, the ancestor's commit, and its jobs record evidence with `capture --workflow <delta key>`:
+
+- the plan job: `--job plan --delta-base <base> --delta-plan <plan file> --delta-parts <n>`;
+- each part: `--job part --delta-part <k>/<n> --delta-base <base> --delta-plan <plan file>`, where
+  the part planned again at its own checkout, to the same bytes.
+
+`capture` refuses (`capture-delta`) a base that is not the `base` input of the dispatch event, not an
+ancestor of the commit, or the commit itself, and a part outside 1 to n. The evidence records no check,
+and `delta`: `base`, `plan` (the SHA-256 of the plan file), `parts` and `part` (null for the plan job);
+its artifacts are `ci-evidence-<delta key>-plan-<attempt>` and `ci-evidence-<delta key>-part-<k>-<attempt>`.
+
+The gate binds the run to the range: the run is at the release commit; the plan job's `base` must be
+the ancestor's commit (`delta-base`); its jobs must be exactly the plan job, the result job and one part
+job per part the plan names (`job-coverage`; with no part, the one other job is the part matrix,
+skipped); every one passed; each part records the same base, the plan job's digest and its own part
+(`delta-base`, `delta-plan`); and every job's evidence is held to the release commit's inputs,
+profiles and identity like any other. An empty plan passes with no part: nothing the table covers
+changed. The decision record keeps `route: "ancestor"`, the release commit's own refusal, the history
+scan, the planner's ids, the ancestor's run and a `delta` member with the delta run, its plan digest,
+parts and jobs.
+
+**What it gives up.** A change that affects a row through something the planner does not follow is
+found by the next scheduled table, not before the release. The planner's rule is the adopter's.
 
 ## The fresh route
 
